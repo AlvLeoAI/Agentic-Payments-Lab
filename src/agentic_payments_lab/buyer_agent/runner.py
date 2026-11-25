@@ -28,6 +28,7 @@ from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 from openai.types.shared import Reasoning
 
 from ..coordinator import BuyerSession
+from ..provider import MerchantTimeout
 from ..storage import blocking_deadline, expired
 from .boundary import ARGUMENTS, Boundary
 from .contracts import AgentReport, Explanation, Goal, ModelUsage, Settings, ToolError, ToolEvent
@@ -205,11 +206,12 @@ class BoundedModel(Model):
             async def invoke(context, raw):
                 try:
                     result = await self.boundary.invoke(name, raw)
-                except Exception:
+                except Exception as exc:
                     # A write may have committed before an error. Never undo accounting.
                     # A step refused or a lock wait cut short by the run deadline is
-                    # that deadline expiring, not a separate tool failure.
-                    late = expired()
+                    # that deadline expiring, not a separate tool failure. A merchant
+                    # call that passed its own limit is also a timeout, never retried.
+                    late = expired() or isinstance(exc, MerchantTimeout)
                     self.event(name, "timeout" if late else "operation_error")
                     self.stop("timeout" if late else "tool_error")
                 encoded = result.model_dump_json()

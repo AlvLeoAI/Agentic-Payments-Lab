@@ -21,8 +21,9 @@ payments are simulated; see the [README](../README.md) for scope and limits.
 
 Status as of 2026-11-24, including the tests added in `da43583`, the comparison
 call timing added in `de0c8d0`, the deadline-bounded lock waits added in
-`f05a74d` and the preflight timeout diagnostic fixed in `fe54a55`. The latency requirements were added on 2026-11-16 and have not been
-measured.
+`f05a74d`, the preflight timeout diagnostic fixed in `fe54a55` and the merchant
+call timeouts added in `995a017`. The latency requirements were added on
+2026-11-16 and have not been measured.
 
 ## Functional requirements
 
@@ -486,12 +487,12 @@ What exists today:
 
 | Path | Overall deadline | Model call timeout | Tool call timeout |
 | --- | --- | --- | --- |
-| Buyer agent run (`run_buyer`), simulator and offline x402 | `Settings.timeout_seconds` around the model and tool loop. Default 30 s, maximum 120 s. | Live client: the same value, zero retries. Scripted or injected model: none of its own. | None of its own. |
-| Evaluation campaign, mock pilot, live pilot | The same run deadline, set from the envelope limit (at most 30 s). | Client timeout from the same limit. The live pilot transport also sets it on each HTTP phase. | None of its own. |
-| Paired comparison episode | `limits.timeout_seconds` (1 to 30 s) around the episode's requests and tool calls. | Client timeout, a per-request deadline on the live exchange, and 30 s per HTTP phase on the provider wire. | None of its own. |
+| Buyer agent run (`run_buyer`), simulator and offline x402 | `Settings.timeout_seconds` around the model and tool loop. Default 30 s, maximum 120 s. | Live client: the same value, zero retries. Scripted or injected model: none of its own. | Simulator: 5 s on each merchant call (the quote in `get_quote`, the delivery in `purchase`). Offline x402 and the other tools: none of its own. |
+| Evaluation campaign, mock pilot, live pilot | The same run deadline, set from the envelope limit (at most 30 s). | Client timeout from the same limit. The live pilot transport also sets it on each HTTP phase. | 5 s on each merchant call. The other tools: none of its own. |
+| Paired comparison episode | `limits.timeout_seconds` (1 to 30 s) around the episode's requests and tool calls. | Client timeout, a per-request deadline on the live exchange, and 30 s per HTTP phase on the provider wire. | 5 s on each merchant call. The other tools: none of its own. |
 | Comparison preflight | None over the whole preflight. | 30 s per request, on the client, the exchange and the wire. | No tools. |
 | Generation probe, mock and live | None over the whole probe. | One deadline per provider request, from the probe limit. | No tools are executed. |
-| Simulator purchase without the agent (CLI `purchase`, the demo) | None. | No model. | Not applicable. |
+| Simulator purchase without the agent (CLI `purchase`, the demo) | None. | No model. | No tools. Each merchant call has the same 5 s limit. |
 
 Two operator-invoked calls that are neither model nor tool calls are also bounded:
 x402 evidence observation and delivery retrieval each have a 1 to 30 s limit
@@ -600,6 +601,36 @@ with a scripted deadline clock unless stated:
 - `test_stalled_simulator_tool_call_ends_the_run_as_timeout`: a stalled quote or
   delivery, in real time, ends the run as `timeout`.
 
+Merchant call limits, since `995a017`. `MerchantClient` in `provider.py` has a
+limit per route (`/services`, `/quotes`, `/resources`): 5 seconds by default, at
+most 30. The in-process transport ignores the HTTP client's timeout, so the limit
+is applied as a deadline around the call, as the HTTP client's timeout, and as a
+cap on the merchant's own database lock waits during the call. A call past its
+limit raises `MerchantTimeout` and is not sent again; the merchant may still
+finish it.
+
+- A quote past its limit ends the agent run as `timeout`. Nothing is reserved.
+- A delivery past its limit is recorded as a failed delivery. The payment stays
+  settled, and operator reconciliation retrieves the resource without a second
+  charge.
+- The limit applies wherever the client is used, including reconciliation and a
+  purchase made without the agent.
+
+Direct tests, in [`test_merchant_timeouts.py`](../tests/test_merchant_timeouts.py),
+in real time with the limit shortened to 0.3 s:
+
+- `test_every_route_has_a_limit_and_overrides_are_bounded`.
+- `test_stalled_merchant_call_ends_at_its_own_limit` (six cases): on each route,
+  a handler that never returns, as a coroutine or blocked in a worker thread,
+  ends at the limit, and the request is sent once.
+- `test_merchant_lock_wait_is_capped_by_the_call_limit`: with a real lock held on
+  the merchant's database, the quote fails at the limit and no lock wait is
+  longer than it.
+- `test_quote_timeout_ends_the_agent_run_as_timeout`: the report says `timeout`
+  long before the 30-second run deadline, with nothing reserved or charged.
+- `test_delivery_timeout_keeps_the_settlement_and_is_not_retried`: one charge,
+  delivery `failed`, and reconciliation delivers without a second charge.
+
 Expiry of timeouts that were only configured before, in
 [`test_timeout_expiry.py`](../tests/test_timeout_expiry.py):
 
@@ -622,9 +653,19 @@ Expiry of timeouts that were only configured before, in
 
 Where the requirement is not met:
 
-- **No tool call has its own timeout.** `list_services`, `get_quote`, `purchase`
-  and `get_purchase_status` are bounded only by the run or episode deadline. The
-  in-process merchant client used by `get_quote` and `purchase` sets no timeout.
+- **Only the merchant calls have a limit of their own.** `list_services` and
+  `get_purchase_status` make no merchant call, and the ledger and payment steps
+  of `purchase` are bounded only by the run or episode deadline and the lock
+  waits above. The offline x402 buyer's tools have no limit of their own.
+- **A merchant call that passes its limit is abandoned, not stopped.** A handler
+  blocked in a worker thread keeps running, so the merchant may record a quote or
+  a delivery after the buyer has given up. Delivery is idempotent, and
+  reconciliation returns the recorded resource.
+- **No real HTTP is exercised.** The HTTP client's timeout is set but the
+  in-process transport ignores it, so no test shows a socket timeout.
+- **In the comparison episode, a merchant timeout ends the episode as `timeout`,**
+  the same code as the episode deadline. The episode result does not say which
+  of the two expired.
 - **The payment adapter call is still synchronous.** The deadline cannot
   interrupt it. Its lock waits are bounded as described above, but work inside an
   adapter that is not a lock wait has no limit of its own.
@@ -742,7 +783,8 @@ x402 stores already use short waits of 0.1 to 0.2 seconds.
 With one owner process the 30-second wait is not expected to be reached. Since
 `f05a74d` it is only an upper limit inside an agent run or a comparison episode:
 there each wait is capped by the time left before the deadline (NFR-L1). Outside
-a declared deadline the 30 seconds still applies. If concurrent writers are ever
+a declared deadline the 30 seconds still applies, except during a merchant call:
+since `995a017` the merchant store's waits are capped by that call's limit. If concurrent writers are ever
 introduced, the lock wait must be revisited together with the latency targets.
 
 ## Gaps
@@ -757,7 +799,7 @@ introduced, the lock wait must be revisited together with the latency targets.
 | 6 | NFR-3 | No pytest test asserts network isolation. It relies on a fixture and the validator. |
 | 7 | NFR-4 | No test of the clock itself, and none that financial decisions never read wall-clock time. |
 | 8 | FR-14, FR-15 | Not implemented. FR-14's mechanism is undecided. |
-| 9 | NFR-L1 | No tool call has its own timeout, and the in-process merchant client sets none. Only the run or episode deadline bounds a tool call. |
+| 9 | NFR-L1 | Closed in `995a017` for the merchant client: every merchant call has a limit per route, 5 s by default. Still open: the tools that make no merchant call and the offline x402 buyer's tools have no limit of their own, and the HTTP client's timeout is set but not exercised, because the transport is in process. |
 | 10 | NFR-L1 | Closed in `f05a74d` for the agent run and the comparison episode: lock waits are capped by the time left, a purchase starts no new step after the deadline, and tests let the deadline pass during the payment call. Still open: the payment adapter call is synchronous, and paths without a declared deadline keep the 30-second wait. |
 | 11 | NFR-L1 | The deadline covers the model and tool loop only, not setup or finalization. It is per run, not per task, and a purchase made without the agent has none. The per-run part can wait, because replay creates no new exposure. |
 | 12 | NFR-L1 | Closed in `f05a74d`, with one limit: the pilot transport test raises the HTTP layer's timeout and exercises no socket timeout. The two preflight cases were strict `xfail` until `fe54a55` closed gap 16. |
@@ -782,8 +824,7 @@ Planned order for the latency gaps, as three separate tasks:
    remaining deadline, and add expiry tests for the three timeouts that are
    configured but never tested. Done in `f05a74d`, which also found gap 16
    (closed in `fe54a55`).
-3. **Gap 9:** per-tool timeouts on the merchant client. The risk is low while the
-   merchant is in process. It is mandatory before the x402 phase introduces real
-   HTTP.
+3. **Gap 9:** per-tool timeouts on the merchant client. Done in `995a017`. The
+   limit has to be exercised over real HTTP when the x402 phase introduces it.
 
 Gap 13 is measured with the scenario set. Gap 11 is not scheduled.

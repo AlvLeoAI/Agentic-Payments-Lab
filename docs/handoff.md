@@ -110,7 +110,11 @@ operator reconciliation. It changes no authorization or accounting rule and no
 schema. `fe54a55` changes one recorded value: a fresh version-2 preflight whose
 30-second deadline expires now stores the diagnostic reason `timeout` where it
 stored `cancelled`. Stop behavior, the journal schema and the retained
-version-1 preflight are unchanged. None has a retained local
+version-1 preflight are unchanged. `995a017` changes runtime behavior: every
+call to the simulator's merchant has its own limit, 5 seconds per route. A quote
+past it ends the agent run as `timeout`; a delivery past it is recorded as
+failed and left for operator reconciliation. It changes no authorization or
+accounting rule and no schema. None has a retained local
 evidence run of its own: hosted CI runs the full isolated suite on each pull
 request. Every other change since `cb91e9c` is documentation or the
 CI job timeout. To check, run `git diff --stat cb91e9c..HEAD`.

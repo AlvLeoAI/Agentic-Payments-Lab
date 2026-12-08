@@ -1,5 +1,7 @@
 """Local merchant and an HTTP client that cannot open a network connection."""
 
+import asyncio
+from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
 
@@ -21,7 +23,10 @@ from .domain import (
 )
 from .payments import SimulatedPayments
 from .policy import QUOTE_TTL
-from .storage import Database
+from .storage import Database, blocking_deadline
+
+# Seconds allowed for one merchant call, per route. The default for each tool.
+MERCHANT_TIMEOUTS = {"/services": 5.0, "/quotes": 5.0, "/resources": 5.0}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS quotes (quote_id TEXT PRIMARY KEY, data TEXT NOT NULL);
@@ -150,11 +155,26 @@ class MockProvider:
         return envelope
 
 
-class MerchantClient:
-    """Routes are fixed and metadata URLs are never used for transport."""
+class MerchantTimeout(TimeoutError):
+    """A merchant call passed its own limit. Its outcome at the merchant is unknown."""
 
-    def __init__(self, app: FastAPI):
+
+class MerchantClient:
+    """Routes are fixed and metadata URLs are never used for transport.
+
+    Every call has its own limit, per route. The in-process transport ignores the
+    HTTP client's timeout, so the limit is also a deadline around the call, and it
+    caps the lock waits of the merchant's own database calls. A call that passes
+    its limit is abandoned, not retried: the merchant may still finish it.
+    """
+
+    def __init__(self, app: FastAPI, *, timeouts: Mapping[str, float] | None = None):
         self.app = app
+        self.timeouts = {**MERCHANT_TIMEOUTS, **(timeouts or {})}
+        if set(self.timeouts) != set(MERCHANT_TIMEOUTS) or any(
+            not 0 < limit <= 30 for limit in self.timeouts.values()
+        ):
+            raise ValueError("Merchant timeouts must be 0 < n <= 30 for the fixed routes")
 
     async def request(self, method: str, route: str, data: dict | None = None) -> httpx.Response:
         if (method, route) not in {
@@ -163,13 +183,20 @@ class MerchantClient:
             ("POST", "/resources"),
         }:
             raise ValueError("Route is outside the local merchant interface")
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=self.app),
-            base_url="http://mock-provider.invalid",
-            trust_env=False,
-            follow_redirects=False,
-        ) as client:
-            return await client.request(method, route, json=data)
+        limit = self.timeouts[route]
+        try:
+            async with asyncio.timeout(limit):
+                with blocking_deadline(limit):
+                    async with httpx.AsyncClient(
+                        transport=httpx.ASGITransport(app=self.app),
+                        base_url="http://mock-provider.invalid",
+                        trust_env=False,
+                        follow_redirects=False,
+                        timeout=limit,
+                    ) as client:
+                        return await client.request(method, route, json=data)
+        except (TimeoutError, httpx.TimeoutException):
+            raise MerchantTimeout("merchant_timeout") from None
 
     async def quote(self, request: PurchaseRequest) -> Quote:
         response = await self.request("POST", "/quotes", request.model_dump(mode="json"))
